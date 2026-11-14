@@ -1335,7 +1335,8 @@ class GoogleMeetUIMethods:
 
         # AKAL 14-nov: the bot is inside the meeting. Announce BOT_JOINED_MEETING right now, instead of
         # after the UI steps below. From here on nothing may raise: every step is best effort.
-        self.run_post_admission_step("announce_bot_joined_meeting", self.announce_bot_joined_meeting_once)
+        # Recording permission and media sending start after these steps, in repeatedly_attempt_to_join_meeting.
+        self.run_post_admission_step("announce_bot_joined_meeting", self.announce_bot_joined_meeting_once, True)
 
         self.run_post_admission_step("enable_captions", self.attempt_to_enable_captions)
 

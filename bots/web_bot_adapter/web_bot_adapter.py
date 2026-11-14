@@ -130,6 +130,8 @@ class WebBotAdapter(BotAdapter):
         self.joined_at = None
         # AKAL 14-nov: True once BOT_JOINED_MEETING was sent (it is now sent at admission, see announce_bot_joined_meeting_once)
         self.joined_meeting_announced = False
+        # AKAL 14-nov: True once the after-join setup (recording permission, media sending) was run
+        self.after_join_setup_finished = False
         # AKAL 14-nov (issue #1100): "unknown-..." audio sources already logged
         self.unknown_audio_participant_ids_logged = set()
         self.recording_permission_granted_at = None
@@ -1143,30 +1145,50 @@ class WebBotAdapter(BotAdapter):
 
             sleep(1)
 
-        # AKAL 14-nov: normally already announced at admission (Google Meet); other adapters announce here as before.
+        # AKAL 14-nov: Google Meet already announced joined at admission and only finishes the setup here;
+        # other adapters announce here as before.
         self.announce_bot_joined_meeting_once()
 
     # AKAL 14-nov: sends BOT_JOINED_MEETING exactly once. The Google Meet adapter calls this as soon as
-    # admission is confirmed, before the best-effort UI steps (captions, incoming video, language).
-    def announce_bot_joined_meeting_once(self):
-        if self.joined_meeting_announced:
-            return
-        self.joined_meeting_announced = True
-        logger.info("AKAL announcing BOT_JOINED_MEETING")
+    # admission is confirmed (with defer_after_join_setup=True), before the best-effort UI steps.
+    def announce_bot_joined_meeting_once(self, defer_after_join_setup=False):
+        if not self.joined_meeting_announced:
+            self.joined_meeting_announced = True
+            logger.info("AKAL announcing BOT_JOINED_MEETING")
+            self.retry_after_join_step("joined announcement", self.send_bot_joined_meeting_if_not_sent)
 
-        # AKAL 14-nov: if this setup fails, try again without restarting the browser. Never leave the room for it.
+        # AKAL 14-nov: the Google Meet adapter defers this part until its UI steps are done, like upstream did.
+        # It turns media sending on, and the page then takes a snapshot of the audio tracks and opens the chat
+        # panel: too early and it could miss audio tracks or collide with the captions / settings steps.
+        if not defer_after_join_setup:
+            self.finish_after_join_setup_once()
+
+    def send_bot_joined_meeting_if_not_sent(self):
+        # after_bot_joined_meeting sends BOT_JOINED_MEETING and sets joined_at right after
+        if self.joined_at is None:
+            self.after_bot_joined_meeting()
+
+    def finish_after_join_setup_once(self):
+        if self.after_join_setup_finished:
+            return
+        self.after_join_setup_finished = True
+        self.retry_after_join_step("recording permission and media sending", self.run_after_join_setup)
+
+    # AKAL 14-nov: if a step of the after-join setup fails, try again without restarting the browser.
+    # Never leave the room for it.
+    def retry_after_join_step(self, step_name, step_function):
         max_attempts = 3
         for attempt_number in range(1, max_attempts + 1):
             try:
-                self.run_after_join_setup()
+                step_function()
                 if attempt_number > 1:
-                    logger.info(f"AKAL after-join setup ok on attempt {attempt_number}")
+                    logger.info(f"AKAL after-join setup ok on attempt {attempt_number}: {step_name}")
                 return
             except Exception as e:
-                logger.exception(f"AKAL after-join setup error on attempt {attempt_number}/{max_attempts}, NOT restarting the browser: {e.__class__.__name__}: {e}")
+                logger.exception(f"AKAL after-join setup error on attempt {attempt_number}/{max_attempts} ({step_name}), NOT restarting the browser: {e.__class__.__name__}: {e}")
                 if attempt_number < max_attempts:
                     sleep(2)
-        logger.error(f"AKAL after-join setup FAILED after {max_attempts} attempts. The bot stays in the meeting. joined_event_sent={self.joined_at is not None} recording_permission_sent={self.recording_permission_granted_at is not None} media_sending_enabled={self.media_sending_enable_timestamp_ms is not None}")
+        logger.error(f"AKAL after-join setup FAILED after {max_attempts} attempts ({step_name}). The bot stays in the meeting. joined_event_sent={self.joined_at is not None} recording_permission_sent={self.recording_permission_granted_at is not None} media_sending_enabled={self.media_sending_enable_timestamp_ms is not None}")
 
     # AKAL 14-nov: the after-join setup, written so that it can be run again after a failure
     # without sending BOT_JOINED_MEETING or BOT_RECORDING_PERMISSION_GRANTED twice.
