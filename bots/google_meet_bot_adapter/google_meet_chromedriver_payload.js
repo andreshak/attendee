@@ -1079,6 +1079,15 @@ class UserManager {
         return currentUser.status === this.MEETING_STATUS.IN_WAITING_ROOM;
     }
 
+    // AKAL 14-nov (from upstream PR #1107): true once the roster says the bot itself is inside the meeting.
+    // Like currentUserIsInWaitingRoom, this returns false until the roster includes the bot.
+    currentUserIsInMeeting() {
+        if (!this.currentUserId) return false;
+        const currentUser = this.allUsersMap.get(this.currentUserId);
+        if (!currentUser) return false;
+        return currentUser.status === this.MEETING_STATUS.IN_MEETING;
+    }
+
     getCurrentUsersInMeeting() {
         return Array.from(this.currentUsersMap.values()).filter(user => user.status === this.MEETING_STATUS.IN_MEETING);
     }
@@ -2348,6 +2357,12 @@ const handleAudioTrack = async (event) => {
                     if (firstUserId) {
                         ws.sendPerParticipantAudio(firstUserId, audioData);
                     }
+                } else if (contributingSources.length > 0) {
+                    // AKAL 14-nov (issue #1100): the audio has a contributing source, but that source is not in
+                    // deviceOutputMap, so we cannot tell which participant it is. Do not drop the audio: send it
+                    // with a stable id built from the source, so the receiver still gets the voice.
+                    const loudestUnknownSource = [...contributingSources].sort((a, b) => (b?.audioLevel || 0) - (a?.audioLevel || 0))[0];
+                    ws.sendPerParticipantAudio(`unknown-${loudestUnknownSource.source}`, audioData);
                 }
                 
                 // Pass through the original frame

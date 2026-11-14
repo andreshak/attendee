@@ -121,6 +121,27 @@ class GoogleMeetUIMethods:
             logger.info("Clicking others_may_see_your_meeting_differently_button")
             self.click_element_forcefully(others_may_see_your_meeting_differently_button, step)
 
+    # AKAL 14-nov: brought from upstream v1.93.2-v1.93.4 (commits 84dc3b7b, 9c51d237, 73ef7ac6).
+    # Some meetings show a "Continue as guest" / "Sign in with Google" screen before the name input
+    def look_for_continue_as_guest_button(self, step):
+        continue_as_guest_button = self.find_element_by_selector(By.XPATH, '//button[contains(., "Continue as guest")] | //div[@role="button"][contains(., "Continue as guest")]')
+        if not continue_as_guest_button:
+            return
+
+        if not hasattr(self, "continue_as_guest_button_last_clicked_at"):
+            self.continue_as_guest_button_last_clicked_at = None
+
+        # The page takes a moment to transition after clicking, so don't click again while that's happening
+        if self.continue_as_guest_button_last_clicked_at and time.time() - self.continue_as_guest_button_last_clicked_at < 10:
+            return
+
+        logger.info("Clicking continue_as_guest_button")
+        if self.ui_interaction_mode == "humanized":
+            self.humanized_navigate_to_and_click_element(continue_as_guest_button)
+        else:
+            self.click_element_with_fallback_to_forceful_click(continue_as_guest_button, step)
+        self.continue_as_guest_button_last_clicked_at = time.time()
+
     def look_for_blocked_element(self, step):
         cannot_join_element = self.find_element_by_selector(By.XPATH, '//*[contains(text(), "You can\'t join this video call") or contains(text(), "There is a problem connecting to this video call")]')
         if cannot_join_element:
@@ -199,10 +220,13 @@ class GoogleMeetUIMethods:
     def check_if_waiting_room_timeout_exceeded(self, waiting_room_timeout_started_at, step):
         waiting_room_timeout_exceeded = time.time() - waiting_room_timeout_started_at > self.automatic_leave_configuration.waiting_room_timeout_seconds
         if waiting_room_timeout_exceeded:
-            # If there is more than one participant in the meeting, then the bot was just let in and we should not timeout
-            if len(self.participants_info) > 1:
-                logger.warning("Waiting room timeout exceeded, but there is more than one participant in the meeting. Not aborting join attempt.")
+            # AKAL 14-nov (issue #1130): the roster also arrives while the bot is still in the waiting room, so
+            # "more than one participant seen" does not prove admission. Only skip the timeout if the bot is really admitted.
+            admission_signal = self.admission_signal()
+            if admission_signal:
+                logger.warning(f"AKAL waiting room timeout exceeded, but the bot is admitted (signal={admission_signal}). Not aborting join attempt.")
                 return
+            logger.warning(f"AKAL waiting room timeout of {self.automatic_leave_configuration.waiting_room_timeout_seconds}s exceeded and the bot is NOT admitted (participants seen so far: {len(self.participants_info)}). Aborting join attempt.")
             self.abort_join_attempt()
             logger.warning("Waiting room timeout exceeded. Raising UiCouldNotJoinMeetingWaitingRoomTimeoutException")
             raise UiCouldNotJoinMeetingWaitingRoomTimeoutException("Waiting room timeout exceeded", step)
@@ -278,7 +302,7 @@ class GoogleMeetUIMethods:
         return False
 
     def retrieve_name_input_element(self):
-        return WebDriverWait(self.driver, 1).until(EC.element_to_be_clickable((By.CSS_SELECTOR, 'input[type="text"][aria-label="Your name"]')))
+        return WebDriverWait(self.driver, 1).until(EC.element_to_be_clickable((By.CSS_SELECTOR, 'input[type="text"][aria-label="Your name"], input[type="text"][aria-label="Enter your name"]')))  # AKAL 14-nov: "Enter your name" variant, from upstream v1.93.x
 
     UNSHIFTED_PUNCTUATION = {
         "-": "minus",
@@ -504,6 +528,7 @@ class GoogleMeetUIMethods:
             except TimeoutException as e:
                 self.look_for_blocked_element("name_input")
                 self.look_for_login_required_element("name_input")
+                self.look_for_continue_as_guest_button("name_input")  # AKAL 14-nov: from upstream v1.93.x
                 self.check_if_meeting_is_found()
 
                 if self.google_meet_bot_login_session and self.join_now_button_is_present():
@@ -539,13 +564,72 @@ class GoogleMeetUIMethods:
         WebDriverWait(self.driver, 5).until(EC.presence_of_element_located((By.CSS_SELECTOR, 'button[aria-label="Captions and translation"][aria-pressed="true"]')))
         logger.info("Confirmed captions were enabled")
 
-    def click_captions_button(self):
-        num_attempts_to_look_for_captions_button = self.automatic_leave_configuration.waiting_room_timeout_seconds * 2
-        logger.info("Waiting for captions button...")
+    CAPTIONS_BUTTON_SELECTOR = 'button[aria-label="Turn on captions"], button[aria-label="Captions and translation"]'
+
+    # AKAL 14-nov: admission check, following upstream PR #1107. Returns the name of the signal that
+    # confirms the bot is inside the meeting, or None if it is not (yet) admitted.
+    #   "roster": the participant roster says the bot's own status is IN_MEETING (most reliable).
+    #   "captions_button": the in-call captions button is present (the signal upstream used before),
+    #                      accepted only if the roster does not say the bot is in the waiting room.
+    def admission_signal(self):
+        in_waiting_room = False
+        try:
+            if self.driver.execute_script("return window.userManager?.currentUserIsInMeeting() ?? false;"):
+                self.consecutive_admission_check_errors = 0
+                return "roster"
+            in_waiting_room = self.driver.execute_script("return window.userManager?.currentUserIsInWaitingRoom() ?? false;")
+            self.consecutive_admission_check_errors = 0
+        except Exception as e:
+            self.consecutive_admission_check_errors = getattr(self, "consecutive_admission_check_errors", 0) + 1
+            self.last_admission_check_error = e
+            logger.info(f"AKAL could not read the participant roster for admission status: {e}")
+
+        if not in_waiting_room and self.find_element_by_selector(By.CSS_SELECTOR, self.CAPTIONS_BUTTON_SELECTOR):
+            return "captions_button"
+        return None
+
+    # AKAL 14-nov: this is the part of the old click_captions_button that waited to be let in.
+    # Everything here happens BEFORE admission, so it keeps the previous behaviour: the same checks
+    # and the same exceptions (retryable or not) as before.
+    def wait_for_admission(self):
+        step = "wait_for_admission"
+        logger.info("AKAL waiting to be admitted to the meeting...")
+        self.consecutive_admission_check_errors = 0
         waiting_room_timeout_started_at = time.time()
+        last_progress_log_at = waiting_room_timeout_started_at
+        while True:
+            admission_signal = self.admission_signal()
+            if admission_signal:
+                logger.info(f"AKAL admission confirmed via {admission_signal} after {time.time() - waiting_room_timeout_started_at:.1f}s")
+                return admission_signal
+
+            # If the browser stopped answering, fail like before (retryable) instead of waiting for the timeout
+            if self.consecutive_admission_check_errors >= 10:
+                logger.warning("AKAL could not check admission 10 times in a row. Raising UiCouldNotLocateElementException")
+                raise UiCouldNotLocateElementException("Could not check if admitted to the meeting.", step, getattr(self, "last_admission_check_error", None))
+
+            self.look_for_blocked_element(step)
+            self.look_for_denied_your_request_element(step)
+            self.click_this_meeting_is_being_recorded_join_now_button(step)
+            self.click_others_may_see_your_meeting_differently_button(step)
+            self.check_if_in_waiting_room(step)
+            self.look_for_incoming_video_is_disabled_element()
+            self.check_if_waiting_room_timeout_exceeded(waiting_room_timeout_started_at, step)
+
+            if time.time() - last_progress_log_at >= 60:
+                last_progress_log_at = time.time()
+                logger.info(f"AKAL still waiting for admission: {time.time() - waiting_room_timeout_started_at:.0f}s elapsed of {self.automatic_leave_configuration.waiting_room_timeout_seconds}s, waiting_room_message_sent={self.sent_bot_put_in_waiting_room_message}, participants seen={len(self.participants_info)}")
+
+            time.sleep(1)
+
+    # AKAL 14-nov: after admission, turning captions on is best effort (see run_post_admission_step).
+    # Bounded number of attempts, following upstream PR #1107.
+    def attempt_to_enable_captions(self):
+        num_attempts_to_look_for_captions_button = 20
+        logger.info("Waiting for captions button...")
         for attempt_to_look_for_captions_button_index in range(num_attempts_to_look_for_captions_button):
             try:
-                captions_button = WebDriverWait(self.driver, 1).until(EC.presence_of_element_located((By.CSS_SELECTOR, 'button[aria-label="Turn on captions"], button[aria-label="Captions and translation"]')))
+                captions_button = WebDriverWait(self.driver, 1).until(EC.presence_of_element_located((By.CSS_SELECTOR, self.CAPTIONS_BUTTON_SELECTOR)))
                 logger.info("Captions button found")
                 if captions_button.get_attribute("aria-label") == "Captions and translation":
                     self.enable_captions_via_keyboard_shortcut(captions_button)
@@ -555,40 +639,38 @@ class GoogleMeetUIMethods:
                 WebDriverWait(self.driver, 5).until(EC.presence_of_element_located((By.CSS_SELECTOR, 'button[aria-label="Turn off captions"]')))
                 logger.info("Confirmed captions were enabled")
                 return
-            except UiCouldNotClickElementException as e:
+            except (UiCouldNotClickElementException, TimeoutException) as e:
                 self.click_this_meeting_is_being_recorded_join_now_button("click_captions_button")
                 self.click_others_may_see_your_meeting_differently_button("click_captions_button")
-                last_check_could_not_click_element = attempt_to_look_for_captions_button_index == num_attempts_to_look_for_captions_button - 1
-                if last_check_could_not_click_element:
-                    logger.warning("Could not click captions button. Raising UiCouldNotClickElementException")
-                    raise e
-            except TimeoutException as e:
-                self.look_for_blocked_element("click_captions_button")
-                self.look_for_denied_your_request_element("click_captions_button")
-                self.click_this_meeting_is_being_recorded_join_now_button("click_captions_button")
-                self.click_others_may_see_your_meeting_differently_button("click_captions_button")
-                self.check_if_in_waiting_room("click_captions_button")
                 self.look_for_incoming_video_is_disabled_element()
-                self.check_if_waiting_room_timeout_exceeded(waiting_room_timeout_started_at, "click_captions_button")
+                if attempt_to_look_for_captions_button_index == num_attempts_to_look_for_captions_button - 1:
+                    raise e
 
-                last_check_timed_out = attempt_to_look_for_captions_button_index == num_attempts_to_look_for_captions_button - 1
-                if last_check_timed_out:
-                    self.look_for_asking_to_be_let_in_element_after_waiting_period_expired("click_captions_button")
+    # AKAL 14-nov: give the "Incoming video is set to audio only" notice a few seconds to show up
+    # before falling back to the settings dialog.
+    def disable_incoming_video_after_admission(self):
+        for _ in range(3):
+            self.look_for_incoming_video_is_disabled_element()
+            if self.confirmed_incoming_video_is_disabled:
+                break
+            time.sleep(1)
+        self.disable_incoming_video_in_ui()
 
-                    logger.warning("Could not find captions button. Timed out. Raising UiCouldNotLocateElementException")
-                    raise UiCouldNotLocateElementException(
-                        "Could not find captions button. Timed out.",
-                        "click_captions_button",
-                        e,
-                    )
-
-            except Exception as e:
-                logger.warning(f"Could not find captions button. Unknown error {e} of type {type(e)}. Raising UiCouldNotLocateElementException")
-                raise UiCouldNotLocateElementException(
-                    "Could not find captions button. Unknown error.",
-                    "click_captions_button",
-                    e,
-                )
+    # AKAL 14-nov: once the bot is admitted, a UI step that fails must never restart the browser
+    # (that makes the bot leave the room and ask to join again). Log it and carry on.
+    def run_post_admission_step(self, step_name, step_function, *args):
+        try:
+            step_function(*args)
+            logger.info(f"AKAL post-admission step ok: {step_name}")
+            return True
+        except Exception as e:
+            logger.warning(f"AKAL post-admission step FAILED, continuing without retry: step={step_name} error={type(e).__name__}: {e} inner_step={getattr(e, 'step', None)} inner_exception={type(getattr(e, 'inner_exception', None)).__name__}")
+            # A failed step can leave a menu or the settings dialog open. Try to close it.
+            try:
+                ActionChains(self.driver).send_keys(Keys.ESCAPE).perform()
+            except Exception as escape_error:
+                logger.warning(f"AKAL could not send ESC after failed post-admission step {step_name}: {escape_error}")
+            return False
 
     def check_if_meeting_is_found(self):
         meeting_not_found_texts = [
@@ -1224,23 +1306,31 @@ class GoogleMeetUIMethods:
         else:
             self.click_element_with_fallback_to_forceful_click(join_button, "join_button")
 
-        self.click_captions_button()
+        # AKAL 14-nov: before admission everything stays as it was (same checks, same retries).
+        self.wait_for_admission()
 
         self.wait_for_host_if_needed()
 
+        # AKAL 14-nov: the bot is inside the meeting. Announce BOT_JOINED_MEETING right now, instead of
+        # after the UI steps below. From here on nothing may raise: every step is best effort.
+        self.run_post_admission_step("announce_bot_joined_meeting", self.announce_bot_joined_meeting_once)
+
+        self.run_post_admission_step("enable_captions", self.attempt_to_enable_captions)
+
         if not self.disable_incoming_video:
-            self.set_layout(layout_to_select)
+            self.run_post_admission_step("set_layout", self.set_layout, layout_to_select)
 
         if self.disable_incoming_video:
-            self.disable_incoming_video_in_ui()
+            self.run_post_admission_step("disable_incoming_video_in_ui", self.disable_incoming_video_after_admission)
 
         if self.google_meet_closed_captions_language:
-            self.select_language(self.google_meet_closed_captions_language)
+            self.run_post_admission_step("select_language", self.select_language, self.google_meet_closed_captions_language)
 
         if os.getenv("DO_NOT_RECORD_MEETING_REACTIONS") == "true":
             self.turn_off_reactions()
 
-        self.ready_to_show_bot_image()
+        self.run_post_admission_step("ready_to_show_bot_image", self.ready_to_show_bot_image)
+        logger.info("AKAL post-admission steps finished")
 
     def verify_expected_audio_configuration(self):
         # Just in case we don't want to run this check anymore, we'll have an env var to bypass it.

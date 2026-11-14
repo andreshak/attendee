@@ -128,6 +128,10 @@ class WebBotAdapter(BotAdapter):
 
         self.silence_detection_activated = False
         self.joined_at = None
+        # AKAL 14-nov: True once BOT_JOINED_MEETING was sent (it is now sent at admission, see announce_bot_joined_meeting_once)
+        self.joined_meeting_announced = False
+        # AKAL 14-nov (issue #1100): "unknown-..." audio sources already logged
+        self.unknown_audio_participant_ids_logged = set()
         self.recording_permission_granted_at = None
 
         self.ready_to_send_chat_messages = False
@@ -294,6 +298,12 @@ class WebBotAdapter(BotAdapter):
             # Byte 5 contains the participant ID length
             participant_id_length = int.from_bytes(message[4:5], byteorder="little")
             participant_id = message[5 : 5 + participant_id_length].decode("utf-8")
+
+            # AKAL 14-nov (issue #1100): the page now forwards audio it cannot attribute to a participant
+            # with the id "unknown-<source>". Log each such id once.
+            if participant_id.startswith("unknown-") and participant_id not in self.unknown_audio_participant_ids_logged:
+                self.unknown_audio_participant_ids_logged.add(participant_id)
+                logger.warning(f"AKAL per-participant audio from a source with no known participant. Forwarding it as participant id {participant_id}")
 
             # Convert the float32 audio data to numpy array
             audio_data = np.frombuffer(message[(5 + participant_id_length) :], dtype=np.float32)
@@ -1012,11 +1022,22 @@ class WebBotAdapter(BotAdapter):
         num_retries = 0
         max_retries = 3
         authorized_user_not_in_meeting_first_seen_at = None
+        join_attempt_number = 0  # AKAL 14-nov: only used for logging
 
         while num_retries <= max_retries:
+            join_attempt_number += 1
+            last_join_error = None
             try:
-                self.init_driver()
-                self.attempt_to_join_meeting()
+                try:
+                    self.init_driver()
+                    self.attempt_to_join_meeting()
+                except Exception as e:
+                    # AKAL 14-nov: safety net. If BOT_JOINED_MEETING was already announced the bot is inside the
+                    # meeting, so no error may restart the browser (init_driver closes Chrome = the bot leaves the room).
+                    if not self.joined_meeting_announced:
+                        last_join_error = e
+                        raise
+                    logger.exception(f"AKAL error after admission ignored, NOT retrying and NOT restarting the browser: {e.__class__.__name__}: {e}")
                 logger.info("Successfully joined meeting")
                 break
 
@@ -1117,8 +1138,21 @@ class WebBotAdapter(BotAdapter):
 
                 num_retries += 1
 
+            # AKAL 14-nov: we only get here when the join attempt failed BEFORE admission and is going to be retried.
+            logger.warning(f"AKAL join retry before admission: attempt {join_attempt_number} failed, restarting the browser and trying again. cause={last_join_error.__class__.__name__} step={getattr(last_join_error, 'step', None)} message={last_join_error} num_retries={num_retries}/{max_retries} num_expected_exceptions={num_expected_exceptions}")
+
             sleep(1)
 
+        # AKAL 14-nov: normally already announced at admission (Google Meet); other adapters announce here as before.
+        self.announce_bot_joined_meeting_once()
+
+    # AKAL 14-nov: sends BOT_JOINED_MEETING exactly once. The Google Meet adapter calls this as soon as
+    # admission is confirmed, before the best-effort UI steps (captions, incoming video, language).
+    def announce_bot_joined_meeting_once(self):
+        if self.joined_meeting_announced:
+            return
+        self.joined_meeting_announced = True
+        logger.info("AKAL announcing BOT_JOINED_MEETING")
         self.after_bot_joined_meeting()
         self.subclass_specific_after_bot_joined_meeting()
 
