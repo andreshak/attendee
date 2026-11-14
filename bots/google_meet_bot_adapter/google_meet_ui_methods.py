@@ -10,7 +10,7 @@ from urllib.parse import quote, urlparse
 import redis
 import requests
 from django.conf import settings
-from selenium.common.exceptions import ElementNotInteractableException, NoSuchElementException, StaleElementReferenceException, TimeoutException
+from selenium.common.exceptions import ElementNotInteractableException, NoSuchElementException, StaleElementReferenceException, TimeoutException, WebDriverException
 from selenium.webdriver.common.action_chains import ActionChains
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
@@ -584,8 +584,22 @@ class GoogleMeetUIMethods:
             self.last_admission_check_error = e
             logger.info(f"AKAL could not read the participant roster for admission status: {e}")
 
-        if not in_waiting_room and self.find_element_by_selector(By.CSS_SELECTOR, self.CAPTIONS_BUTTON_SELECTOR):
+        captions_button_is_present = bool(self.find_element_by_selector(By.CSS_SELECTOR, self.CAPTIONS_BUTTON_SELECTOR))
+        if not captions_button_is_present:
+            self.captions_button_seen_while_roster_says_waiting_room_since = None
+            return None
+        if not in_waiting_room:
+            self.captions_button_seen_while_roster_says_waiting_room_since = None
             return "captions_button"
+
+        # AKAL 14-nov: the roster says "waiting room" but the in-call captions button is on screen. If that lasts
+        # 15 seconds in a row the roster is stale: the bot is inside, so do not let the waiting room timeout abort it.
+        if getattr(self, "captions_button_seen_while_roster_says_waiting_room_since", None) is None:
+            self.captions_button_seen_while_roster_says_waiting_room_since = time.time()
+        seconds_visible = time.time() - self.captions_button_seen_while_roster_says_waiting_room_since
+        if seconds_visible >= 15:
+            logger.warning(f"AKAL roster says the bot is in the waiting room, but the captions button has been visible for {seconds_visible:.0f}s. Treating the bot as admitted (signal=captions_button_override).")
+            return "captions_button_override"
         return None
 
     # AKAL 14-nov: this is the part of the old click_captions_button that waited to be let in.
@@ -625,7 +639,7 @@ class GoogleMeetUIMethods:
     # AKAL 14-nov: after admission, turning captions on is best effort (see run_post_admission_step).
     # Bounded number of attempts, following upstream PR #1107.
     def attempt_to_enable_captions(self):
-        num_attempts_to_look_for_captions_button = 20
+        num_attempts_to_look_for_captions_button = 40
         logger.info("Waiting for captions button...")
         for attempt_to_look_for_captions_button_index in range(num_attempts_to_look_for_captions_button):
             try:
@@ -639,12 +653,20 @@ class GoogleMeetUIMethods:
                 WebDriverWait(self.driver, 5).until(EC.presence_of_element_located((By.CSS_SELECTOR, 'button[aria-label="Turn off captions"]')))
                 logger.info("Confirmed captions were enabled")
                 return
-            except (UiCouldNotClickElementException, TimeoutException) as e:
-                self.click_this_meeting_is_being_recorded_join_now_button("click_captions_button")
-                self.click_others_may_see_your_meeting_differently_button("click_captions_button")
-                self.look_for_incoming_video_is_disabled_element()
+            except (UiCouldNotClickElementException, WebDriverException) as e:
+                # AKAL 14-nov: WebDriverException covers TimeoutException, StaleElementReferenceException and the rest
+                # of selenium's errors. A bad attempt does not abort the step: go on with the next attempt.
                 if attempt_to_look_for_captions_button_index == num_attempts_to_look_for_captions_button - 1:
                     raise e
+                if not isinstance(e, TimeoutException):
+                    logger.warning(f"AKAL enable captions attempt {attempt_to_look_for_captions_button_index + 1}/{num_attempts_to_look_for_captions_button} failed with {type(e).__name__}. Trying again.")
+                    time.sleep(1)  # a timeout already waited; keep the same pace for the other errors
+                try:
+                    self.click_this_meeting_is_being_recorded_join_now_button("click_captions_button")
+                    self.click_others_may_see_your_meeting_differently_button("click_captions_button")
+                    self.look_for_incoming_video_is_disabled_element()
+                except Exception as dialog_error:
+                    logger.warning(f"AKAL error handling dialogs while enabling captions: {type(dialog_error).__name__}: {dialog_error}. Trying again.")
 
     # AKAL 14-nov: give the "Incoming video is set to audio only" notice a few seconds to show up
     # before falling back to the settings dialog.

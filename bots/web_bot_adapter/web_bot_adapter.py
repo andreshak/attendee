@@ -1153,7 +1153,39 @@ class WebBotAdapter(BotAdapter):
             return
         self.joined_meeting_announced = True
         logger.info("AKAL announcing BOT_JOINED_MEETING")
-        self.after_bot_joined_meeting()
+
+        # AKAL 14-nov: if this setup fails, try again without restarting the browser. Never leave the room for it.
+        max_attempts = 3
+        for attempt_number in range(1, max_attempts + 1):
+            try:
+                self.run_after_join_setup()
+                if attempt_number > 1:
+                    logger.info(f"AKAL after-join setup ok on attempt {attempt_number}")
+                return
+            except Exception as e:
+                logger.exception(f"AKAL after-join setup error on attempt {attempt_number}/{max_attempts}, NOT restarting the browser: {e.__class__.__name__}: {e}")
+                if attempt_number < max_attempts:
+                    sleep(2)
+        logger.error(f"AKAL after-join setup FAILED after {max_attempts} attempts. The bot stays in the meeting. joined_event_sent={self.joined_at is not None} recording_permission_sent={self.recording_permission_granted_at is not None} media_sending_enabled={self.media_sending_enable_timestamp_ms is not None}")
+
+    # AKAL 14-nov: the after-join setup, written so that it can be run again after a failure
+    # without sending BOT_JOINED_MEETING or BOT_RECORDING_PERMISSION_GRANTED twice.
+    def run_after_join_setup(self):
+        # after_bot_joined_meeting sends BOT_JOINED_MEETING and sets joined_at right after
+        if self.joined_at is None:
+            self.after_bot_joined_meeting()
+
+        # A previous attempt stopped half-way inside after_bot_can_record_meeting
+        if self.recording_permission_granted_at is not None and self.media_sending_enable_timestamp_ms is None:
+            if getattr(self, "send_frames", False):
+                # BOT_RECORDING_PERMISSION_GRANTED was already sent. Only finish turning media sending on.
+                self.driver.execute_script("window.ws?.enableMediaSending();")
+                self.first_buffer_timestamp_ms_offset = self.driver.execute_script("return performance.timeOrigin;")
+                self.media_sending_enable_timestamp_ms = time.time() * 1000
+                return
+            # The message itself failed, so let after_bot_can_record_meeting send it again
+            self.recording_permission_granted_at = None
+
         self.subclass_specific_after_bot_joined_meeting()
 
     def after_bot_joined_meeting(self):
