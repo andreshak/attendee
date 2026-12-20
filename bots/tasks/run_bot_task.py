@@ -14,7 +14,38 @@ logger = logging.getLogger(__name__)
 def run_bot(self, bot_id):
     logger.info(f"Running bot {bot_id}")
     bot_controller = BotController(bot_id)
-    bot_controller.run()
+    try:
+        bot_controller.run()
+    finally:
+        akal_fail_bot_if_it_ended_without_a_final_event(bot_controller)
+
+
+def akal_fail_bot_if_it_ended_without_a_final_event(bot_controller):
+    # AKAL 20-dic: a bot task must never end leaving the bot in STAGED/JOINING/WAITING_ROOM with no final event
+    # (seen in production: bots stuck in "joining" forever). If that happens, record a FATAL_ERROR so the API
+    # and the webhooks say the truth and the caller can launch a replacement.
+    try:
+        from bots.models import BotEventManager, BotEventSubTypes, BotEventTypes, BotStates
+
+        if getattr(bot_controller, "akal_relaunch_scheduled", False):
+            return
+        bot = bot_controller.bot_in_db
+        bot.refresh_from_db()
+        if bot.state not in (BotStates.JOINING, BotStates.WAITING_ROOM):
+            return
+        logger.error(f"AKAL bot {bot.object_id} task ended while the bot was still in state {bot.state}: recording FATAL_ERROR")
+        BotEventManager.create_event(
+            bot=bot,
+            event_type=BotEventTypes.FATAL_ERROR,
+            event_sub_type=BotEventSubTypes.FATAL_ERROR_PROCESS_TERMINATED,
+            event_metadata={"akal_task_ended_without_final_event": True},
+        )
+        try:
+            bot_controller.cleanup()
+        except Exception:
+            logger.exception("AKAL cleanup after task ended without final event failed")
+    except Exception:
+        logger.exception("AKAL could not record the final event for a bot task that ended early")
 
 
 def kill_child_processes():

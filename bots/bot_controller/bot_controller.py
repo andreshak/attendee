@@ -2104,6 +2104,18 @@ class BotController:
                 self.cleanup()
                 return
 
+            # AKAL 20-dic: restart_bot_pod only works on Kubernetes. On Celery it left the bot in JOINING forever
+            # with no final event and orphaned chrome processes. Here: close this attempt cleanly and run the bot
+            # again in a fresh worker process (fresh Chrome). The 15 minute rule above ends the retries with FATAL_ERROR.
+            if os.getenv("LAUNCH_BOT_METHOD") != "kubernetes":
+                from bots.tasks.run_bot_task import run_bot
+
+                logger.info("AKAL blocked by platform repeatedly (celery mode): cleaning up and relaunching the bot task in 20 seconds")
+                self.akal_relaunch_scheduled = True
+                run_bot.apply_async(args=[self.bot_in_db.id], countdown=20)
+                self.cleanup()
+                return
+
             logger.info("Received message that we were blocked by platform repeatedly, so recreating pod")
             # Run task to restart the bot pod with 1 minute delay
             restart_bot_pod.apply_async(args=[self.bot_in_db.id], countdown=60)
