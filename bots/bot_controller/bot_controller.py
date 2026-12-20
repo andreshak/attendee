@@ -2124,9 +2124,14 @@ class BotController:
                 # The join thread already returned; this makes adapter.leave() a no-op so no MEETING_ENDED is sent
                 if self.adapter:
                     self.adapter.left_meeting = True
-                run_bot.apply_async(args=[self.bot_in_db.id], countdown=20)
+                # Clean up first and only then schedule the relaunch, so the old attempt's cleanup
+                # (chrome shutdown, recording file upload/delete) can never overlap with the new attempt
                 self.akal_relaunch_scheduled = True
-                self.cleanup()
+                bot_id_to_relaunch = self.bot_in_db.id
+                try:
+                    self.cleanup()
+                finally:
+                    run_bot.apply_async(args=[bot_id_to_relaunch], countdown=20)
                 return
 
             logger.info("Received message that we were blocked by platform repeatedly, so recreating pod")
