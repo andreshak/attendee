@@ -14,6 +14,16 @@ logger = logging.getLogger(__name__)
 def run_bot(self, bot_id):
     logger.info(f"Running bot {bot_id}")
     bot_controller = BotController(bot_id)
+    # AKAL 20-dic: a redelivered task for a bot that already finished would sit in the main loop for an hour,
+    # holding one of the worker's slots (this is how the queue got clogged). Nothing to do for such a bot.
+    try:
+        from bots.models import BotStates
+
+        if bot_controller.bot_in_db.state in BotStates.post_meeting_states():
+            logger.info(f"AKAL bot {bot_id} is already in post-meeting state {bot_controller.bot_in_db.state}: not running it again")
+            return
+    except Exception:
+        logger.exception("AKAL could not check the bot state before running it")
     try:
         bot_controller.run()
     finally:

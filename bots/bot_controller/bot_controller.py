@@ -2110,9 +2110,22 @@ class BotController:
             if os.getenv("LAUNCH_BOT_METHOD") != "kubernetes":
                 from bots.tasks.run_bot_task import run_bot
 
+                self.bot_in_db.refresh_from_db()
+                if self.bot_in_db.state != BotStates.JOINING:
+                    logger.info(f"AKAL blocked by platform repeatedly but bot is in state {self.bot_in_db.state}, so not relaunching")
+                    self.cleanup()
+                    return
+
                 logger.info("AKAL blocked by platform repeatedly (celery mode): cleaning up and relaunching the bot task in 20 seconds")
-                self.akal_relaunch_scheduled = True
+                # Same reset restart_bot_pod does: without it the relaunched task fails with "already initiated this bot request"
+                last_bot_event = self.bot_in_db.last_bot_event()
+                last_bot_event.requested_bot_action_taken_at = None
+                last_bot_event.save()
+                # The join thread already returned; this makes adapter.leave() a no-op so no MEETING_ENDED is sent
+                if self.adapter:
+                    self.adapter.left_meeting = True
                 run_bot.apply_async(args=[self.bot_in_db.id], countdown=20)
+                self.akal_relaunch_scheduled = True
                 self.cleanup()
                 return
 
